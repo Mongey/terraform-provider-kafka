@@ -216,143 +216,78 @@ func aclInfo(d *schema.ResourceData) StringlyTypedACL {
 	return s
 }
 
-// waitForACLToBeVisible waits for an ACL to be visible in Kafka after creation
-// This handles eventual consistency issues with Kafka ACL propagation
-func waitForACLToBeVisible(ctx context.Context, c *LazyClient, expectedACL StringlyTypedACL) error {
-	maxRetries := 10
-	retryInterval := 200 * time.Millisecond
-
-	for i := 0; i < maxRetries; i++ {
-		// Check if context is cancelled
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-
-		// Invalidate cache to ensure we get fresh data
-		err := c.InvalidateACLCache()
-		if err != nil {
-			return fmt.Errorf("failed to invalidate ACL cache: %w", err)
-		}
-
-		// List all ACLs
-		acls, err := c.ListACLs()
-		if err != nil {
-			return fmt.Errorf("failed to list ACLs: %w", err)
-		}
-
-		// Check if our ACL exists
-		for _, foundACLs := range acls {
-			if foundACLs.ResourceName != expectedACL.Name {
-				continue
-			}
-
-			for _, acl := range foundACLs.Acls {
-				foundACL := StringlyTypedACL{
-					ACL: ACL{
-						Principal:      acl.Principal,
-						Host:           acl.Host,
-						Operation:      ACLOperationToString(acl.Operation),
-						PermissionType: ACLPermissionTypeToString(acl.PermissionType),
-					},
-					Resource: Resource{
-						Type:              ACLResourceToString(foundACLs.ResourceType),
-						Name:              foundACLs.ResourceName,
-						PatternTypeFilter: foundACLs.ResourcePatternType.String(),
-					},
-				}
-
-				// Check for exact match
-				if expectedACL.String() == foundACL.String() {
-					log.Printf("[INFO] ACL %s is now visible in Kafka (attempt %d)", expectedACL, i+1)
-					return nil
-				}
-			}
-		}
-
-		// If not found and not the last attempt, wait before retrying
-		if i < maxRetries-1 {
-			log.Printf("[DEBUG] ACL %s not yet visible, retrying in %v (attempt %d/%d)", expectedACL, retryInterval, i+1, maxRetries)
-			time.Sleep(retryInterval)
-		}
+// aclIsVisible asks Kafka for exactly this ACL with one filtered DescribeAcls
+// request, instead of invalidating the cache and listing every ACL on the cluster.
+func aclIsVisible(c *LazyClient, expectedACL StringlyTypedACL) (bool, error) {
+	resources, err := c.DescribeACLs(expectedACL)
+	if err != nil {
+		return false, err
 	}
 
-	return fmt.Errorf("ACL %s was not visible in Kafka after %d attempts over %v", expectedACL, maxRetries, time.Duration(maxRetries)*retryInterval)
+	for _, foundACLs := range resources {
+		for _, acl := range foundACLs.Acls {
+			foundACL := StringlyTypedACL{
+				ACL: ACL{
+					Principal:      acl.Principal,
+					Host:           acl.Host,
+					Operation:      ACLOperationToString(acl.Operation),
+					PermissionType: ACLPermissionTypeToString(acl.PermissionType),
+				},
+				Resource: Resource{
+					Type:              ACLResourceToString(foundACLs.ResourceType),
+					Name:              foundACLs.ResourceName,
+					PatternTypeFilter: foundACLs.ResourcePatternType.String(),
+				},
+			}
+			if expectedACL.String() == foundACL.String() {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
-// waitForACLToBeDeleted waits for an ACL to be removed from Kafka after deletion
-// This handles eventual consistency issues with Kafka ACL propagation
-func waitForACLToBeDeleted(ctx context.Context, c *LazyClient, deletedACL StringlyTypedACL) error {
+// waitForACL polls until the ACL's visibility matches wantVisible.
+// This handles eventual consistency issues with Kafka ACL propagation.
+func waitForACL(ctx context.Context, c *LazyClient, a StringlyTypedACL, wantVisible bool) error {
 	maxRetries := 10
 	retryInterval := 200 * time.Millisecond
 
 	for i := 0; i < maxRetries; i++ {
-		// Check if context is cancelled
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
 
-		// Invalidate cache to ensure we get fresh data
-		err := c.InvalidateACLCache()
+		visible, err := aclIsVisible(c, a)
 		if err != nil {
-			return fmt.Errorf("failed to invalidate ACL cache: %w", err)
+			return fmt.Errorf("failed to describe ACL: %w", err)
 		}
-
-		// List all ACLs
-		acls, err := c.ListACLs()
-		if err != nil {
-			return fmt.Errorf("failed to list ACLs: %w", err)
-		}
-
-		// Check if our ACL still exists
-		found := false
-		for _, foundACLs := range acls {
-			if foundACLs.ResourceName != deletedACL.Name {
-				continue
+		if visible == wantVisible {
+			// A list refill may have observed older state while this ACL propagated.
+			if err := c.InvalidateACLCache(); err != nil {
+				return fmt.Errorf("failed to invalidate ACL cache: %w", err)
 			}
-
-			for _, acl := range foundACLs.Acls {
-				foundACL := StringlyTypedACL{
-					ACL: ACL{
-						Principal:      acl.Principal,
-						Host:           acl.Host,
-						Operation:      ACLOperationToString(acl.Operation),
-						PermissionType: ACLPermissionTypeToString(acl.PermissionType),
-					},
-					Resource: Resource{
-						Type:              ACLResourceToString(foundACLs.ResourceType),
-						Name:              foundACLs.ResourceName,
-						PatternTypeFilter: foundACLs.ResourcePatternType.String(),
-					},
-				}
-
-				// Check for exact match
-				if deletedACL.String() == foundACL.String() {
-					found = true
-					break
-				}
-			}
-
-			if found {
-				break
-			}
-		}
-
-		// If not found, the ACL has been successfully deleted
-		if !found {
-			log.Printf("[INFO] ACL %s has been removed from Kafka (attempt %d)", deletedACL, i+1)
+			log.Printf("[INFO] ACL %s visible=%t in Kafka (attempt %d)", a, visible, i+1)
 			return nil
 		}
 
-		// If still found and not the last attempt, wait before retrying
 		if i < maxRetries-1 {
-			log.Printf("[DEBUG] ACL %s still visible, retrying in %v (attempt %d/%d)", deletedACL, retryInterval, i+1, maxRetries)
+			log.Printf("[DEBUG] ACL %s visible=%t, want %t, retrying in %v (attempt %d/%d)", a, visible, wantVisible, retryInterval, i+1, maxRetries)
 			time.Sleep(retryInterval)
 		}
 	}
 
-	return fmt.Errorf("ACL %s was still visible in Kafka after %d attempts over %v", deletedACL, maxRetries, time.Duration(maxRetries)*retryInterval)
+	return fmt.Errorf("ACL %s visible=%t after %d attempts over %v, want %t", a, !wantVisible, maxRetries, time.Duration(maxRetries)*retryInterval, wantVisible)
+}
+
+// waitForACLToBeVisible waits for an ACL to be visible in Kafka after creation
+func waitForACLToBeVisible(ctx context.Context, c *LazyClient, expectedACL StringlyTypedACL) error {
+	return waitForACL(ctx, c, expectedACL, true)
+}
+
+// waitForACLToBeDeleted waits for an ACL to be removed from Kafka after deletion
+func waitForACLToBeDeleted(ctx context.Context, c *LazyClient, deletedACL StringlyTypedACL) error {
+	return waitForACL(ctx, c, deletedACL, false)
 }
