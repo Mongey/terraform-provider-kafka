@@ -409,12 +409,9 @@ func (c *Client) DescribeACLs(s StringlyTypedACL) ([]*sarama.ResourceAcls, error
 	if err != nil {
 		return nil, err
 	}
-	err = c.client.RefreshMetadata()
-	if err != nil {
-		return nil, err
-	}
 
 	r := &sarama.DescribeAclsRequest{
+		Version:   int(c.getDescribeAclsRequestAPIVersion()),
 		AclFilter: aclFilter,
 	}
 
